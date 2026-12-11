@@ -1,6 +1,7 @@
-# MD05 Session 17 – Bài tập 1: Khởi tạo EFK/ELK Stack với Docker Compose
+# MD05 Session 17 – EFK/ELK Stack
 
-## Lỗi ban đầu
+## Bài tập 1: Khởi tạo EFK/ELK Stack với Docker Compose
+### Lỗi ban đầu
 Kibana báo `Elasticsearch is unreachable` / `Kibana server is not ready yet` vì cấu hình:
 
 ```yaml
@@ -16,7 +17,7 @@ Elasticsearch có 2 port:
 
 Kibana gửi request HTTP vào port 9300 nên không nhận được phản hồi hợp lệ.
 
-## Cách sửa
+### Cách sửa
 Trong `docker-compose.yml`, đổi về đúng port HTTP:
 
 ```yaml
@@ -29,12 +30,12 @@ Ngoài ra bổ sung:
 - `healthcheck` cho Elasticsearch + `depends_on: condition: service_healthy` để Kibana chỉ khởi động khi ES đã sẵn sàng.
 - Volume `es-data` để giữ dữ liệu khi restart container.
 
-## Chạy
+### Chạy
 ```bash
 docker compose up -d
 ```
 
-## Kiểm tra
+### Kiểm tra
 ```bash
 curl http://localhost:9200              # thông tin cluster ES 7.17.0
 curl http://localhost:5601/api/status   # overall.state = "green"
@@ -47,3 +48,59 @@ Dừng hệ thống:
 docker compose down        # giữ dữ liệu
 docker compose down -v     # xoá luôn volume
 ```
+
+---
+
+## Bài tập 2: Cấu hình Logstash nhận log từ Spring Boot
+
+### Lỗi ban đầu
+Logback gửi log qua TCP tới cổng 5000, **mỗi event là 1 dòng JSON** (kết thúc bằng `\n`), nhưng input `tcp` không khai báo `codec` nên dùng mặc định `plain`. Logstash coi cả dòng là chuỗi thô, nhét vào field `message`, nên không lọc được theo `level`, `traceId`...
+
+![Trước khi sửa](docs/images/bai2-truoc-khi-sua.png)
+
+### Cách sửa – `logstash/pipeline/logstash.conf`
+```conf
+input {
+  tcp {
+    port => 5000
+    codec => json_lines   # tách theo \n và parse từng dòng thành JSON
+  }
+}
+output {
+  elasticsearch {
+    hosts => ["http://elasticsearch:9200"]
+  }
+  stdout { codec => rubydebug }
+}
+```
+Dùng `json_lines` thay vì `json` vì TCP là luồng liên tục, cần tách message theo ký tự xuống dòng.
+
+Sau khi sửa, Logstash tách được các field riêng `level`, `traceId`, `message`:
+
+![Sau khi sửa](docs/images/bai2-sau-khi-sua.png)
+
+### Spring Boot gửi log tới Logstash
+- `build.gradle`: thêm `spring-boot-starter-web` và `net.logstash.logback:logstash-logback-encoder:8.1`.
+- `src/main/resources/logback-spring.xml`: appender `LogstashTcpSocketAppender` gửi tới `localhost:5000` với `LogstashEncoder` (JSON 1 dòng/event), thêm field `app=storex`.
+- `HelloController` (`GET /hello`): ghi 1 log INFO và 1 log ERROR để test.
+
+### Chạy & kiểm tra
+```bash
+docker compose up -d                  # elasticsearch, kibana, logstash
+./gradlew bootRun                     # chạy app ở cổng 8080
+curl http://localhost:8080/hello      # sinh log
+curl "http://localhost:9200/_cat/indices/logstash-*?v"
+```
+Document trong Elasticsearch có cấu trúc (không còn là chuỗi thô):
+```json
+{
+  "message": "Loi gia lap de test Logstash",
+  "level": "ERROR",
+  "level_value": 40000,
+  "logger_name": "org.example.md05_session17_homework.controller.HelloController",
+  "thread_name": "http-nio-8080-exec-4",
+  "app": "storex",
+  "@timestamp": "2026-12-11T04:56:28.873Z"
+}
+```
+Trong Kibana: **Stack Management → Index Patterns** tạo `logstash-*` (time field `@timestamp`), vào **Discover** và lọc bằng KQL `app : "storex" and level : "ERROR"`.
