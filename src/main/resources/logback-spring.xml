@@ -8,14 +8,41 @@
     <!-- Gửi log qua TCP tới Logstash, mỗi event là 1 dòng JSON (khớp với codec json_lines) -->
     <appender name="LOGSTASH" class="net.logstash.logback.appender.LogstashTcpSocketAppender">
         <destination>${LOGSTASH_HOST:-localhost}:5000</destination>
+        <!-- Không chờ vô hạn khi Logstash chậm / mất kết nối -->
+        <connectionTimeout>5 seconds</connectionTimeout>
+        <writeTimeout>10 seconds</writeTimeout>
+        <reconnectionDelay>2 seconds</reconnectionDelay>
+        <keepAliveDuration>5 minutes</keepAliveDuration>
         <encoder class="net.logstash.logback.encoder.LogstashEncoder">
             <!-- Trường app_name được Logstash dùng để đặt tên index -->
             <customFields>{"app_name":"${APP_NAME}"}</customFields>
         </encoder>
     </appender>
 
+    <!-- FIX Bài 4: bọc appender TCP trong AsyncAppender.
+         Luồng nghiệp vụ chỉ bỏ event vào hàng đợi trong RAM rồi đi tiếp,
+         1 worker thread riêng của AsyncAppender mới là thread ghi xuống TCP. -->
+    <appender name="ASYNC_LOGSTASH" class="ch.qos.logback.classic.AsyncAppender">
+        <!-- Đệm được 10.000 event (~1s log lúc cao điểm Sale) -->
+        <queueSize>10000</queueSize>
+        <!-- Khi hàng đợi còn trống < 2.000 chỗ: bỏ TRACE/DEBUG/INFO, vẫn giữ WARN/ERROR -->
+        <discardingThreshold>2000</discardingThreshold>
+        <!-- Hàng đợi đầy thì bỏ log thay vì block thread của request -->
+        <neverBlock>true</neverBlock>
+        <!-- Không lấy file/dòng code của lời gọi log: tốn CPU -->
+        <includeCallerData>false</includeCallerData>
+        <!-- Khi tắt app, chờ tối đa 5s để đẩy nốt log còn trong hàng đợi -->
+        <maxFlushTime>5000</maxFlushTime>
+        <appender-ref ref="LOGSTASH"/>
+    </appender>
+
+    <!-- Logger dùng cho endpoint /load: chỉ gửi sang Logstash, không in ra console -->
+    <logger name="storex.load" level="INFO" additivity="false">
+        <appender-ref ref="ASYNC_LOGSTASH"/>
+    </logger>
+
     <root level="INFO">
         <appender-ref ref="CONSOLE"/>
-        <appender-ref ref="LOGSTASH"/>
+        <appender-ref ref="ASYNC_LOGSTASH"/>
     </root>
 </configuration>

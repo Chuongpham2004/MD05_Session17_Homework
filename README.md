@@ -163,3 +163,98 @@ Kiểm tra trên Kibana Dev Tools – `GET _cat/indices?v`:
 ![Kết quả _cat/indices](docs/images/bai3-cat-indices.png)
 
 Trong Kibana tạo index pattern `user-service-*` và `order-service-*` (hoặc `*-service-*` để xem chung).
+
+---
+
+## Bài tập 4: Phân tích và sửa lỗi Lost Log khi Logstash nghẽn
+
+### Phân tích: vì sao appender TCP đồng bộ làm chậm ứng dụng chính?
+Với appender đồng bộ, lệnh `log.info(...)` chạy ngay trên **thread đang xử lý request**:
+
+```
+Request thread ──► log.info() ──► encode JSON ──► socket.write() ──► Logstash
+                                                     ▲
+                                  Logstash chậm → TCP buffer đầy → write() BLOCK
+```
+1. Logstash xử lý không kịp 10.000 log/s, buffer nhận của nó và TCP send buffer phía app lần lượt đầy.
+2. `socket.write()` phải chờ Logstash đọc bớt dữ liệu, nên thread request bị treo theo.
+3. Tomcat chỉ có khoảng 200 thread. Khi các thread đều kẹt ở bước ghi log thì request mới phải xếp hàng, client gặp **Timeout**, và hệ thống chính bị gián đoạn chỉ vì **hệ thống log** chậm.
+4. Nếu Logstash chết hẳn, mỗi lần gọi log còn phải chờ connect/write timeout, nên app càng chậm hơn.
+
+Ghi log là việc phụ, không được phép làm chậm hoặc làm sập việc chính là xử lý đơn hàng.
+
+### Cách sửa: bọc appender TCP trong `AsyncAppender`
+`src/main/resources/logback-spring.xml`:
+```xml
+<appender name="LOGSTASH" class="net.logstash.logback.appender.LogstashTcpSocketAppender">
+    <destination>${LOGSTASH_HOST:-localhost}:5000</destination>
+    <connectionTimeout>5 seconds</connectionTimeout>
+    <writeTimeout>10 seconds</writeTimeout>
+    <reconnectionDelay>2 seconds</reconnectionDelay>
+    <keepAliveDuration>5 minutes</keepAliveDuration>
+    <encoder class="net.logstash.logback.encoder.LogstashEncoder">
+        <customFields>{"app_name":"${APP_NAME}"}</customFields>
+    </encoder>
+</appender>
+
+<appender name="ASYNC_LOGSTASH" class="ch.qos.logback.classic.AsyncAppender">
+    <queueSize>10000</queueSize>
+    <discardingThreshold>2000</discardingThreshold>
+    <neverBlock>true</neverBlock>
+    <includeCallerData>false</includeCallerData>
+    <maxFlushTime>5000</maxFlushTime>
+    <appender-ref ref="LOGSTASH"/>
+</appender>
+
+<root level="INFO">
+    <appender-ref ref="CONSOLE"/>
+    <appender-ref ref="ASYNC_LOGSTASH"/>   <!-- trỏ vào bản async, không trỏ thẳng LOGSTASH -->
+</root>
+```
+
+```
+Request thread ──► log.info() ──► queue.offer() ──► trả về ngay (vài µs)
+                                      │
+                    AsyncAppender worker thread ──► LogstashTcpSocketAppender ──► Logstash
+```
+
+| Tham số | Giá trị | Ý nghĩa |
+|---|---|---|
+| `queueSize` | 10000 | Hàng đợi trong RAM, đệm được khoảng 1 giây log lúc cao điểm Sale |
+| `discardingThreshold` | 2000 | Khi hàng đợi chỉ còn dưới 2.000 chỗ trống thì bỏ TRACE/DEBUG/INFO và **vẫn giữ WARN/ERROR** |
+| `neverBlock` | true | Hàng đợi đầy thì bỏ log chứ **không block** thread request (mặc định `false` sẽ chờ) |
+| `includeCallerData` | false | Không lấy tên file và số dòng của lời gọi log, vì việc này phải dựng stack trace, tốn CPU |
+| `maxFlushTime` | 5000 | Khi tắt app, chờ tối đa 5 giây để đẩy nốt log còn trong hàng đợi |
+| `connectionTimeout` / `writeTimeout` | 5s / 10s | Worker thread không bị treo vô hạn khi Logstash không phản hồi |
+
+**Đánh đổi:** `neverBlock=true` ưu tiên app chạy ổn định hơn là giữ đủ 100% log. Nếu bắt buộc không được mất log nào (ví dụ log audit), cần thêm một lớp đệm bền vững như **Kafka/Redis** giữa app và Logstash, hoặc bật **Persistent Queue** của Logstash (`queue.type: persisted`) để chịu được lúc Logstash restart.
+
+> Ghi chú: bản thân `LogstashTcpSocketAppender` cũng có sẵn một ring buffer bất đồng bộ (8192 event). `AsyncAppender` thêm một lớp hàng đợi chuẩn của Logback có thể cấu hình rõ ràng: kích thước, ưu tiên giữ WARN/ERROR, chính sách khi đầy, flush lúc shutdown.
+
+### Kiểm tra
+Endpoint `GET /load?n=10000` ghi liền 10.000 dòng log để giả lập đợt Sale, rồi trả về thời gian thread request bị chiếm. Log này đi qua logger `storex.load` và chỉ gửi sang Logstash, không in ra console.
+
+```bash
+docker compose up -d
+./gradlew bootJar
+java -jar build/libs/MD05_Session17_Homework-0.0.1-SNAPSHOT.jar --server.port=8083 --spring.application.name=storex
+
+curl "localhost:8083/load?n=10000"        # Logstash bình thường
+
+docker pause logstash                     # giả lập Logstash nghẽn hoàn toàn
+curl "localhost:8083/load?n=10000"
+curl localhost:8083/hello                 # app vẫn phản hồi bình thường
+docker unpause logstash
+
+curl "localhost:9200/storex-*/_count?q=message:Sale"
+```
+
+Kết quả đo được:
+
+| Tình huống | Thời gian ghi 10.000 log | HTTP |
+|---|---|---|
+| Logstash bình thường | 36 ms | 200 |
+| Logstash bị `pause` (lần 1/2/3) | 10 ms / 12 ms / 8 ms | 200 |
+| `/hello` khi Logstash bị `pause` | 4 ms | 200 |
+
+Kể cả khi Logstash đứng hẳn, request vẫn trả về trong vài ms, **thread xử lý chính không bị block**. Sau khi `unpause`, Elasticsearch nhận được **38.154 / 40.000** log. Phần đã vào hàng đợi được đẩy tiếp lên Logstash, còn khoảng 1.846 log INFO bị bỏ có chủ đích lúc hàng đợi đầy, đúng theo cấu hình `neverBlock` và `discardingThreshold`.
