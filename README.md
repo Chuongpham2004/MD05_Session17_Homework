@@ -158,4 +158,8 @@ health status index                     pri rep docs.count
 yellow open   order-service-2026.12.12    1   1         13
 yellow open   user-service-2026.12.12     1   1         13
 ```
+Kiểm tra trên Kibana Dev Tools – `GET _cat/indices?v`:
+
+![Kết quả _cat/indices](docs/images/bai3-cat-indices.png)
+
 Trong Kibana tạo index pattern `user-service-*` và `order-service-*` (hoặc `*-service-*` để xem chung).
