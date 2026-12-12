@@ -81,7 +81,7 @@ Sau khi sửa, Logstash tách được các field riêng `level`, `traceId`, `me
 
 ### Spring Boot gửi log tới Logstash
 - `build.gradle`: thêm `spring-boot-starter-web` và `net.logstash.logback:logstash-logback-encoder:8.1`.
-- `src/main/resources/logback-spring.xml`: appender `LogstashTcpSocketAppender` gửi tới `localhost:5000` với `LogstashEncoder` (JSON 1 dòng/event), thêm field `app=storex`.
+- `src/main/resources/logback-spring.xml`: appender `LogstashTcpSocketAppender` gửi tới `localhost:5000` với `LogstashEncoder` (JSON 1 dòng/event). *(Bài 3 đổi field `app=storex` thành `app_name`.)*
 - `HelloController` (`GET /hello`): ghi 1 log INFO và 1 log ERROR để test.
 
 ### Chạy & kiểm tra
@@ -104,3 +104,58 @@ Document trong Elasticsearch có cấu trúc (không còn là chuỗi thô):
 }
 ```
 Trong Kibana: **Stack Management → Index Patterns** tạo `logstash-*` (time field `@timestamp`), vào **Discover** và lọc bằng KQL `app : "storex" and level : "ERROR"`.
+
+---
+
+## Bài tập 3: Phân loại Log theo Index trên Elasticsearch
+
+### Vấn đề
+Output Elasticsearch dùng index cố định nên log của `user-service` và `order-service` bị dồn chung vào một index `logstash-*`, khó tách quyền, retention hay tìm kiếm theo service.
+
+### Cách sửa
+**1. Spring Boot gửi kèm `app_name`** – `src/main/resources/logback-spring.xml`:
+```xml
+<springProperty scope="local" name="APP_NAME" source="spring.application.name" defaultValue="unknown-service"/>
+...
+<encoder class="net.logstash.logback.encoder.LogstashEncoder">
+    <customFields>{"app_name":"${APP_NAME}"}</customFields>
+</encoder>
+```
+Mỗi service chỉ cần đặt `spring.application.name` (vd `user-service`, `order-service`).
+
+**2. Logstash dùng index động** – `logstash/pipeline/logstash.conf`:
+```conf
+filter {
+  if ![app_name] {
+    mutate { add_field => { "app_name" => "unknown-service" } }
+  }
+  mutate { lowercase => [ "app_name" ] }   # tên index ES bắt buộc chữ thường
+}
+output {
+  elasticsearch {
+    hosts => ["http://elasticsearch:9200"]
+    index => "%{[app_name]}-%{+YYYY.MM.dd}"
+  }
+}
+```
+- `%{[app_name]}` lấy giá trị field `app_name` của từng event, `%{+YYYY.MM.dd}` lấy ngày từ `@timestamp`.
+- Filter đảm bảo log thiếu `app_name` không tạo ra index tên `%{[app_name]}-...`, và tên có chữ hoa (vd `MD05_Session17_Homework`) không làm ES từ chối index.
+
+### Chạy & kiểm tra
+Giả lập 2 service bằng cùng một jar với tên khác nhau:
+```bash
+docker compose up -d
+./gradlew bootJar
+java -jar build/libs/MD05_Session17_Homework-0.0.1-SNAPSHOT.jar --server.port=8081 --spring.application.name=user-service
+java -jar build/libs/MD05_Session17_Homework-0.0.1-SNAPSHOT.jar --server.port=8082 --spring.application.name=order-service
+curl http://localhost:8081/hello
+curl http://localhost:8082/hello
+curl "http://localhost:9200/_cat/indices?v&s=index"
+```
+Kết quả (`GET _cat/indices`):
+```
+health status index                     pri rep docs.count
+yellow open   order-service-2026.12.12    1   1         13
+yellow open   user-service-2026.12.12     1   1         13
+```
+Trong Kibana tạo index pattern `user-service-*` và `order-service-*` (hoặc `*-service-*` để xem chung).

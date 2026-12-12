@@ -2,11 +2,15 @@
     <include resource="org/springframework/boot/logging/logback/defaults.xml"/>
     <include resource="org/springframework/boot/logging/logback/console-appender.xml"/>
 
+    <!-- Lấy tên service từ spring.application.name (vd: user-service, order-service) -->
+    <springProperty scope="local" name="APP_NAME" source="spring.application.name" defaultValue="unknown-service"/>
+
     <!-- Gửi log qua TCP tới Logstash, mỗi event là 1 dòng JSON (khớp với codec json_lines) -->
     <appender name="LOGSTASH" class="net.logstash.logback.appender.LogstashTcpSocketAppender">
         <destination>${LOGSTASH_HOST:-localhost}:5000</destination>
         <encoder class="net.logstash.logback.encoder.LogstashEncoder">
-            <customFields>{"app":"storex"}</customFields>
+            <!-- Trường app_name được Logstash dùng để đặt tên index -->
+            <customFields>{"app_name":"${APP_NAME}"}</customFields>
         </encoder>
     </appender>
 
