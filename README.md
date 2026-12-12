@@ -258,3 +258,21 @@ Kết quả đo được:
 | `/hello` khi Logstash bị `pause` | 4 ms | 200 |
 
 Kể cả khi Logstash đứng hẳn, request vẫn trả về trong vài ms, **thread xử lý chính không bị block**. Sau khi `unpause`, Elasticsearch nhận được **38.154 / 40.000** log. Phần đã vào hàng đợi được đẩy tiếp lên Logstash, còn khoảng 1.846 log INFO bị bỏ có chủ đích lúc hàng đợi đầy, đúng theo cấu hình `neverBlock` và `discardingThreshold`.
+
+#### Kết quả test lại (ảnh chụp)
+Terminal: sau `docker pause logstash`, `/load` (10.000 log) và `/hello` vẫn trả **HTTP 200 trong khoảng 2–7 ms**:
+
+![Test khi pause Logstash](docs/images/bai4-pause-logstash.png)
+
+Sau `docker unpause logstash`, Kibana Dev Tools `GET storex-*/_count`:
+
+![Đếm log trên Kibana](docs/images/bai4-kibana-count.png)
+
+| Bước | Log ghi ra | Log vào ES (`message:Sale`) |
+|---|---|---|
+| Logstash bình thường | 10.000 | 9.955 |
+| + 2 lần `/load` khi Logstash bị pause | 30.000 | 29.909 (99,7%) |
+
+`_count` trên Kibana ra 29.922 vì có thêm vài log khác của app, ví dụ log khởi động và log `/hello`.
+
+**Vì sao lúc Logstash bình thường vẫn thiếu 45 log?** 10.000 log được ghi dồn trong khoảng 34 ms, nhanh hơn tốc độ worker thread kịp lấy ra. Hàng đợi chạm ngưỡng `discardingThreshold` (chỉ còn dưới 2.000 chỗ trống), nên một ít log INFO bị bỏ để dành chỗ cho WARN/ERROR. Đây đúng là cơ chế "xả van" đã cấu hình. Nếu cần giữ đủ hơn khi traffic dồn đột ngột thì tăng `queueSize`, hoặc đặt `discardingThreshold=0`; khi đó log chỉ bị bỏ lúc hàng đợi đã đầy hẳn.
